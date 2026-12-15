@@ -1,0 +1,455 @@
+// Top Module
+module ldpc_decoder #(
+    parameter Z = 2,             // User settings ( can be b/w 2 and 384)
+    parameter N = 66 * Z,        // Code length
+  	parameter K = 22 * Z,        //Information bits
+    parameter MAX_ITER = 25,     // Maximum iterations
+    parameter QUAN_BITS = 6,     // Quantization bits 
+    parameter MAX_ROW_WEIGHT = 8,  // Maximum row weight
+    parameter MAX_COL_WEIGHT = 4   // Maximum column weight
+)(
+    input wire clk,
+    input wire rst_n,
+    input wire start,
+    input wire [QUAN_BITS-1:0] llr_in,
+    input wire [15:0] llr_addr,
+    input wire llr_wr_en,
+    output reg [N-1:0] decoded_bits,
+    output reg decode_done,
+    output reg decode_valid
+);
+
+    // Internal signals
+    // RAM Outputs now given as per port (A & B)
+    wire [QUAN_BITS-1:0] llr_ram_out;
+    wire [QUAN_BITS-1:0] check_ram_out_a;
+    wire [QUAN_BITS-1:0] check_ram_out_b;
+    wire [QUAN_BITS-1:0] var_ram_out_a;
+    wire [QUAN_BITS-1:0] var_ram_out_b;
+
+    reg [QUAN_BITS-1:0] cnu_din1, cnu_din2;
+    wire [QUAN_BITS-1:0] cnu_dout1, cnu_dout2;
+    wire cnu_valid;
+
+    reg [QUAN_BITS-1:0] vnu_dinc, vnu_dina, vnu_dinb;
+    wire [QUAN_BITS-1:0] vnu_douta, vnu_doutb;
+    wire vnu_bit_dout;
+    wire vnu_valid;
+
+    // Similarly separate address variables for port A & B
+  	reg [15:0] llr_addr_a, llr_addr_b, check_addr_a, check_addr_b, var_addr_a, var_addr_b;
+    reg check_wr_en_a, check_wr_en_b, var_wr_en_a, var_wr_en_b;
+    reg [QUAN_BITS-1:0] check_din_a, check_din_b, var_din_a, var_din_b;
+
+   // 16 bits to accomodate upto z = 384 
+    reg [15:0] vnu_phase_d1, vnu_phase_d2;
+
+    // State Machine states
+    localparam IDLE = 3'b000,
+               INIT = 3'b001,
+               CHECK_UPDATE = 3'b010,
+               VAR_UPDATE = 3'b011,
+               DECISION = 3'b100,
+               DONE = 3'b101;
+
+    reg [2:0] state, next_state;
+    reg [7:0] iter_count;     
+    reg [15:0] addr_count;
+    // 16 bits for the same reason as above.
+    reg [15:0] phase_count;
+
+    reg [N-1:0] decision_bit;
+
+
+    // Instantiation of memory modules
+    // Changed a bit according to the additional ports
+    dual_port_ram #(.DEPTH(N), .WIDTH(QUAN_BITS)) llr_ram (.clk (clk), .addr_a (llr_addr[($clog2(N)-1):0]), .data_a (llr_in), .we_a (llr_wr_en), .q_a(), .addr_b (llr_addr_b[($clog2(N)-1):0]), .data_b ({QUAN_BITS{1'b0}}), .we_b (1'b0),.q_b (llr_ram_out));
+
+
+    dual_port_ram #(.DEPTH(N), .WIDTH(QUAN_BITS)) check_ram (.clk (clk), .addr_a (check_addr_a[($clog2(N)-1):0]), .data_a (check_din_a), .we_a (check_wr_en_a), .q_a (check_ram_out_a), .addr_b (check_addr_b[($clog2(N)-1):0]), .data_b (check_din_b), .we_b (check_wr_en_b), .q_b (check_ram_out_b));
+
+
+    dual_port_ram #(.DEPTH(N), .WIDTH(QUAN_BITS)) var_ram (.clk (clk), .addr_a (var_addr_a[($clog2(N)-1):0]), .data_a (var_din_a), .we_a (var_wr_en_a), .q_a (var_ram_out_a), .addr_b (var_addr_b[($clog2(N)-1):0]), .data_b (var_din_b), .we_b (var_wr_en_b), .q_b (var_ram_out_b));
+
+    // Instantiation of CNU module
+    // Unchanged
+    check_node_unit #(.QUAN_BITS(QUAN_BITS)) cnu (.clk (clk), .rst_n (rst_n), .din1 (cnu_din1), .din2 (cnu_din2), .enable (state == CHECK_UPDATE), .dout1 (cnu_dout1), .dout2 (cnu_dout2), .valid (cnu_valid));
+
+    // Instantiation of VNU module
+    // Unchanged
+    variable_node_unit #(.QUAN_BITS(QUAN_BITS)) vnu (.clk (clk), .rst_n (rst_n), .dinc (vnu_dinc), .dina (vnu_dina), .dinb (vnu_dinb), .enable (state == VAR_UPDATE), .douta (vnu_douta), .doutb (vnu_doutb), .bit_dout (vnu_bit_dout), .valid (vnu_valid));
+
+
+    // Finite State Machine
+    always @(posedge clk or negedge rst_n) begin
+      if (!rst_n) begin
+        state <= IDLE;
+      end else begin
+        state <= next_state;
+      end
+    end
+
+    always @(*) begin
+        next_state = state;
+
+        case (state)
+
+            IDLE: begin
+                if (start)
+                  next_state = INIT;
+            end
+
+            INIT: begin
+                if (addr_count >= N-1)
+                  next_state = CHECK_UPDATE;
+            end
+
+            CHECK_UPDATE: begin
+
+              if (phase_count >= ((N-K)/2 - 1) && iter_count < MAX_ITER)
+                    next_state = VAR_UPDATE;
+                else if (iter_count >= MAX_ITER)
+                    next_state = DONE;
+            end
+
+            VAR_UPDATE: begin
+                if (phase_count >= (N/2 - 1))
+                  next_state = DECISION;
+            end
+
+            DECISION: begin
+                if (addr_count >= N-1)
+                  next_state = CHECK_UPDATE;
+            end
+
+            DONE: begin
+                next_state = IDLE;
+            end
+
+            default: next_state = IDLE;
+
+        endcase
+    end
+
+    // Control logic
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            iter_count <= 0;
+            addr_count <= 0;
+            phase_count <= 0;
+            decode_done <= 0;
+            decode_valid <= 0;
+            decoded_bits <= 0;
+            decision_bit <= 0;
+         end else begin
+
+           case (state)
+
+                IDLE: begin
+                    iter_count <= 0;
+                    addr_count <= 0;
+                    phase_count <= 0;
+                    decode_done <= 0;
+                    decode_valid <= 0;
+                end
+
+                INIT: begin
+                  if (addr_count < N-1) begin
+                        addr_count <= addr_count + 1;
+                  end else begin
+                        addr_count <= 0;
+                        phase_count <= 0;
+                    end
+                end
+
+                CHECK_UPDATE: begin
+                  if (phase_count < ((N-K)/2 - 1)) begin
+                        phase_count <= phase_count + 1;
+                  end else begin
+                        phase_count <= 0;
+                        addr_count <= 0;
+                  end
+                end
+
+                VAR_UPDATE: begin
+                    if (phase_count < (N/2 - 1)) begin
+                        phase_count <= phase_count + 1;
+                    end else begin
+                        phase_count <= 0;
+                        addr_count <= 0;
+                    end
+
+                    if (vnu_valid) begin
+                        decision_bit[vnu_phase_d2 * 2] <= vnu_bit_dout;
+                        decision_bit[vnu_phase_d2 * 2 + 1] <= vnu_doutb[QUAN_BITS-1];
+                    end
+                end
+
+                DECISION: begin
+                  if (addr_count < N-1) begin
+                        addr_count <= addr_count + 1;
+                  end else begin
+                        addr_count <= 0;
+                        iter_count <= iter_count + 1;
+                    end
+                end
+
+                DONE: begin
+                    decoded_bits <= decision_bit;
+                    decode_done <= 1;
+                    decode_valid <= 1;
+                end
+            endcase
+        end
+    end
+
+    // VNU pipeline phase pointer
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            vnu_phase_d1 <= 0;
+            vnu_phase_d2 <= 0;
+        end else begin
+            vnu_phase_d1 <= phase_count;
+            vnu_phase_d2 <= vnu_phase_d1;
+        end
+    end
+
+    // Memory address and control generation
+    always @(*) begin
+        // Default values
+        llr_addr_b = 0;
+        check_addr_a = 0;
+        check_addr_b = 0;
+        check_wr_en_a = 0;
+        check_wr_en_b = 0;
+        check_din_a = 0;
+        check_din_b = 0;
+        var_addr_a = 0;
+        var_addr_b = 0;
+        var_wr_en_a = 0;
+        var_wr_en_b = 0;
+        var_din_a = 0;
+        var_din_b = 0;
+        cnu_din1 = 0;
+        cnu_din2 = 0;
+        vnu_dinc = 0;
+        vnu_dina = 0;
+        vnu_dinb = 0;
+
+        // Changed to accomodate port A & B else there was copying of variable values
+        case (state)
+
+            INIT: begin
+                llr_addr_b = addr_count;
+                var_addr_a = addr_count;
+                var_wr_en_a = 1;
+                var_din_a = llr_ram_out;
+            end
+
+            CHECK_UPDATE: begin
+                var_addr_a = phase_count * 2;
+                var_addr_b = phase_count * 2 + 1;
+                cnu_din1 = var_ram_out_a;
+                cnu_din2 = var_ram_out_b;
+
+                check_addr_a = phase_count * 2;
+                check_din_a = cnu_dout1;
+                check_wr_en_a = cnu_valid;
+
+                check_addr_b = phase_count * 2 + 1;
+                check_din_b = cnu_dout2;
+                check_wr_en_b = cnu_valid;
+            end
+
+            VAR_UPDATE: begin
+                llr_addr_b = phase_count * 2;
+                vnu_dinc = llr_ram_out;
+
+                check_addr_a = phase_count * 2;
+                check_addr_b = phase_count * 2 + 1;
+                vnu_dina = check_ram_out_a;
+                vnu_dinb = check_ram_out_b;
+
+                var_addr_a = phase_count * 2;
+                var_din_a = vnu_douta;
+                var_wr_en_a = vnu_valid;
+
+                var_addr_b = phase_count * 2 + 1;
+                var_din_b = vnu_doutb;
+                var_wr_en_b = vnu_valid;
+            end
+        endcase
+    end
+
+endmodule
+
+
+// CNU Module
+module check_node_unit #(
+    parameter QUAN_BITS  = 6
+)(
+    input wire clk,
+    input wire rst_n,
+    input wire [QUAN_BITS-1:0] din1,
+    input wire [QUAN_BITS-1:0] din2,
+    input wire enable,
+    output reg [QUAN_BITS-1:0] dout1,
+    output reg [QUAN_BITS-1:0] dout2,
+    output reg valid
+);
+
+   // Internal signals
+    wire sign1, sign2;
+    wire [QUAN_BITS-2:0] beta1, beta2;
+    reg sign_out;
+    reg [QUAN_BITS-2:0] min_val;
+    reg enable_d1;
+
+    assign sign1 = din1[QUAN_BITS-1];
+    assign sign2 = din2[QUAN_BITS-1];
+    assign beta1 = din1[QUAN_BITS-2:0];
+    assign beta2 = din2[QUAN_BITS-2:0];
+
+    //1: Find minimum values
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            min_val <= {(QUAN_BITS-1){1'b1}};
+            sign_out <= 1'b0;
+            enable_d1 <= 1'b0;
+        end else if (enable) begin
+            min_val <= (beta1 < beta2) ? beta1 : beta2;
+            sign_out <= sign1 ^ sign2;
+            enable_d1 <= 1'b1;
+        end else begin
+            enable_d1 <= 1'b0;
+        end
+    end
+
+   //2: Apply correction and generate output
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dout1 <= 0;
+            dout2 <= 0;
+            valid <= 1'b0;
+        end else if (enable_d1) begin
+          	dout1 <= {sign_out, min_val - (min_val >> 2)};
+          	dout2 <= {sign_out, min_val - (min_val >> 2)};
+            valid <= 1'b1;
+        end else begin
+            valid <= 1'b0;
+        end
+    end
+
+endmodule
+
+
+// VNU Module
+module variable_node_unit #(
+    parameter QUAN_BITS = 6
+)(
+    input wire clk,
+    input wire rst_n,
+    input wire [QUAN_BITS-1:0] dinc,
+  	input wire [QUAN_BITS-1:0] dina, // CNU result 1
+  	input wire [QUAN_BITS-1:0] dinb, // Check update result 2
+    input wire enable,
+    output reg [QUAN_BITS-1:0] douta,
+    output reg [QUAN_BITS-1:0] doutb,
+    output reg bit_dout,
+    output reg valid
+);
+
+    reg signed [QUAN_BITS+1:0] sum_temp;
+    reg signed [QUAN_BITS+1:0] dinc_signed, dina_signed, dinb_signed;
+    reg signed [QUAN_BITS+1:0] diff_a, diff_b;
+    reg enable_d1;
+
+    always @(*) begin
+        dinc_signed = {{2{dinc[QUAN_BITS-1]}}, dinc[QUAN_BITS-2:0]};
+        dina_signed = {{2{dina[QUAN_BITS-1]}}, dina[QUAN_BITS-2:0]};
+        dinb_signed = {{2{dinb[QUAN_BITS-1]}}, dinb[QUAN_BITS-2:0]};
+    end
+
+    // 1: Sum all inputs
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sum_temp  <= 0;
+            enable_d1 <= 1'b0;
+        end else if (enable) begin
+            sum_temp <= dinc_signed + dina_signed + dinb_signed;
+            enable_d1 <= 1'b1;
+        end else begin
+            enable_d1 <= 1'b0;
+        end
+    end
+
+    // 2: Generate outputs
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            douta <= 0;
+            doutb <= 0;
+            bit_dout <= 1'b0;
+            valid <= 1'b0;
+        end else if (enable_d1) begin
+            diff_a = sum_temp - dina_signed;
+            diff_b = sum_temp - dinb_signed;
+
+            douta <= diff_a[QUAN_BITS-1:0];
+            doutb <= diff_b[QUAN_BITS-1:0];
+
+          // Decision bit (sign of sum)
+            bit_dout <= sum_temp[QUAN_BITS+1];
+            valid <= 1'b1;
+        end else begin
+            valid <= 1'b0;
+        end
+    end
+
+endmodule
+
+
+// Dual port RAM Module
+module dual_port_ram #(
+    parameter DEPTH = 4096,
+    parameter WIDTH = 6,
+    parameter ADDR_BITS = $clog2(DEPTH)
+)(
+    input wire clk,
+    input wire [ADDR_BITS-1:0] addr_a,
+    input wire [ADDR_BITS-1:0] addr_b,
+    input wire [WIDTH-1:0] data_a,
+    input wire [WIDTH-1:0] data_b,
+    input wire we_a,
+    input wire we_b,
+    output reg [WIDTH-1:0] q_a,
+    output reg [WIDTH-1:0] q_b
+);
+
+    // Memory array
+    reg [WIDTH-1:0] ram [0:DEPTH-1];
+
+    // Initialize memory
+    integer i;
+    initial begin
+      for (i = 0; i < DEPTH; i = i + 1) begin
+            ram[i] = {WIDTH{1'b0}};
+      end
+    end
+
+    // Port A
+    always @(posedge clk) begin
+      if (we_a) begin
+        ram[addr_a] <= data_a;
+      end
+        q_a <= ram[addr_a];
+    end
+
+    // Port B
+    always @(posedge clk) begin
+      if (we_b) begin
+        ram[addr_b] <= data_b;
+      end
+        q_b <= ram[addr_b];
+    end
+
+endmodule

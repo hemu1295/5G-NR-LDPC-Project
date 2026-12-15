@@ -1,0 +1,58 @@
+# Simulation and wave outputs
+*.vvp
+*.vcd
+*.fst
+*.wlf
+obj_dir/
+
+# Vendor FPGA/project outputs
+*.jou
+*.str
+*.dcp
+*.bit
+*.bin
+*.edf
+*.edif
+.Xil/
+*.runs/
+*.sim/
+*.hw/
+*.cache/
+*.ip_user_files/
+*.gen/
+*.srcs/
+
+# Python/cache artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Local editor/OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+
+# Generated regression byproducts
+results/pipeline_depth_sweep_real_bg1.csv
+results/rtl_prototypes/test_vectors/
+results/rtl_prototypes/sim/
+
+# Local tool downloads and Codex workspace state
+tools/
+toolchains/
+oss-cad-suite*/
+.codex/
+# Generated validation logs are local and may contain machine paths.
+*.log
+
+# Small Category-B evidence logs are intentionally curated.
+!results/rtl_handoff_category_b/phase1_sv_validation.log
+!results/rtl_handoff_category_b/phase2_sv_validation.log
+!results/rtl_handoff_category_b/phase2_python_qc_validation.log
+!results/rtl_handoff_category_b/phase3_sv_validation.log
+!results/rtl_handoff_category_b/python_regression_validation.log

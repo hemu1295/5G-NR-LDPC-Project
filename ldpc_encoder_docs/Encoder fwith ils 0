@@ -1,0 +1,665 @@
+module ldpc_encoder_bg1_ils0_lowlat #(
+    parameter int ZMAX = 384,
+    parameter int Kb   = 22,
+    parameter int Mb   = 46,
+    parameter int Nb   = 68
+)(
+    input  logic              clk,
+    input  logic              rst_n,
+
+    // Config (paper-style naming)
+    input  logic [8:0]        zc_cfg,          // 2..ZMAX
+    input  logic              bg_sel,          // 0=BG1_B1, 1=BG1_B2
+    input  logic              puncture_2z,     // drop first 2 columns in output stream
+    input  logic [Kb-1:0]     shorten_mask,    // if 1: treat S[j]=0
+
+    // Control
+    input  logic              start,           // begin accepting S columns (and CST on-the-fly)
+    output logic              busy,
+    output logic              encode_done,      // 1-cycle pulse when compute finished (P2 ready)
+
+    // Input stream (message columns)
+    input  logic              msg_wr_en,
+    output logic              msg_wr_ready,
+    input  logic [ZMAX-1:0]   msg_in,
+    output logic [$clog2(Kb)-1:0] msg_addr,
+
+    // Output stream (codeword columns)
+    output logic              encode_valid,
+    input  logic              encode_ready,
+    output logic [ZMAX-1:0]   codeword_out,
+    output logic [$clog2(Nb)-1:0] codeword_addr
+);
+
+    localparam int P1c = 4;
+    localparam int P2c = Mb - 4; // 42
+
+    // ------------------------------------------------
+    // Derived / internal
+    // ------------------------------------------------
+    logic              msg_load_pulse;
+    logic [ZMAX-1:0]   msg_in_eff;
+
+    // -------------------------
+    // Effective Z clamp
+    // -------------------------
+    logic [8:0] z_eff;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) z_eff <= 9'd2;
+        else begin
+            if (zc_cfg < 9'd2)       z_eff <= 9'd2;
+            else if (zc_cfg > ZMAX)  z_eff <= ZMAX[8:0];
+            else                     z_eff <= zc_cfg;
+        end
+    end
+
+    // ================================================================
+    // H-matrix ROM shift lookup (BG1 ILS0)
+    // row: 0..45, col: 0..67, returns shift or -1
+    // ================================================================
+    function automatic int signed h_matrix_rom_shift(input int row, input int col);
+        int signed s;
+        begin
+            s = -1;
+            case (row)
+                0: begin case (col)
+                    0: s=250; 1: s=69;  2: s=226; 3: s=159;
+                    5: s=100; 6: s=10;
+                    9: s=59;  10:s=229; 11:s=110; 12:s=191; 13:s=9;
+                    15:s=195; 16:s=23;
+                    18:s=190; 19:s=35; 20:s=239; 21:s=31;
+                    22:s=1;   23:s=0;
+                endcase end
+                1: begin case (col)
+                    0: s=2;   2: s=239; 3: s=117; 4: s=124; 5: s=71;
+                    7: s=222; 8: s=104; 9: s=173;
+                    11:s=220; 12:s=102;
+                    14:s=109; 15:s=132; 16:s=142; 17:s=155;
+                    19:s=255; 21:s=28;
+                    22:s=0; 23:s=0; 24:s=0;
+                endcase end
+                2: begin case (col)
+                    0: s=106; 1: s=111; 2: s=185;
+                    4: s=63;  5: s=117; 6: s=93;  7: s=229; 8: s=177;
+                    9: s=95;  10:s=39;
+                    13:s=142; 14:s=225; 15:s=225;
+                    17:s=245; 18:s=205; 19:s=251; 20:s=117;
+                    24:s=0; 25:s=0;
+                endcase end
+                3: begin case (col)
+                    0: s=121; 1: s=89;  3: s=84;  4: s=20;
+                    6: s=150; 7: s=131; 8: s=243;
+                    10:s=136; 11:s=86;  12:s=246; 13:s=219; 14:s=211;
+                    16:s=240; 17:s=76;  18:s=244;
+                    20:s=144; 21:s=12;  22:s=1;
+                    25:s=0;
+                endcase end
+                4: begin case (col)
+                    0: s=157; 1: s=102; 26:s=0;
+                endcase end
+                5: begin case (col)
+                    0: s=205; 1: s=236; 3: s=194; 12:s=231;
+                    16:s=28;  21:s=123; 22:s=115; 27:s=0;
+                endcase end
+                6: begin case (col)
+                    0: s=183; 6: s=22;  10:s=28;  11:s=87;
+                    13:s=244; 17:s=253; 18:s=157; 20:s=211; 28:s=0;
+                endcase end
+                7: begin case (col)
+                    0: s=220; 1: s=44;  4: s=159; 7: s=31;  8: s=167;
+                    14:s=104; 29:s=0;
+                endcase end
+                8: begin case (col)
+                    0: s=112; 1: s=4;   3: s=7;   12:s=211; 16:s=102;
+                    19:s=164; 21:s=109; 22:s=241; 24:s=90;  30:s=0;
+                endcase end
+                9: begin case (col)
+                    0: s=103; 1: s=182; 10:s=100; 11:s=21;  13:s=142;
+                    17:s=14;  18:s=61;  20:s=216; 31:s=0;
+                endcase end
+                10: begin case (col)
+                    1: s=98;  2: s=149; 4: s=167; 7: s=160; 8: s=49;
+                    14:s=58;  32:s=0;
+                endcase end
+                11: begin case (col)
+                    0: s=77;  1: s=41;  12:s=83;  16:s=182; 21:s=78;
+                    22:s=252; 23:s=22;  33:s=0;
+                endcase end
+                12: begin case (col)
+                    0: s=160; 1: s=42;  10:s=21;  11:s=32;  13:s=234;
+                    18:s=7;   34:s=0;
+                endcase end
+                13: begin case (col)
+                    0: s=177; 3: s=248; 7: s=151; 20:s=185; 23:s=62; 35:s=0;
+                endcase end
+                14: begin case (col)
+                    0: s=206; 12:s=55;  15:s=206; 16:s=127; 17:s=16;  21:s=229; 36:s=0;
+                endcase end
+                15: begin case (col)
+                    0: s=40;  1: s=96;  10:s=65;  13:s=63;  18:s=75;  25:s=179; 37:s=0;
+                endcase end
+                16: begin case (col)
+                    1: s=64;  3: s=49;  11:s=49;  20:s=51;  22:s=154; 38:s=0;
+                endcase end
+                17: begin case (col)
+                    0: s=7;   14:s=164; 16:s=59;  17:s=1;   21:s=144; 39:s=0;
+                endcase end
+                18: begin case (col)
+                    1: s=42;  12:s=233; 13:s=8;   18:s=155; 19:s=147; 40:s=0;
+                endcase end
+                19: begin case (col)
+                    0: s=60;  1: s=73;  7: s=72;  8: s=127; 10:s=224; 41:s=0;
+                endcase end
+                20: begin case (col)
+                    0: s=151; 3: s=186; 9: s=217; 11:s=47;  22:s=160; 42:s=0;
+                endcase end
+                21: begin case (col)
+                    1: s=249; 5: s=121; 16:s=100; 20:s=131; 21:s=171; 43:s=0;
+                endcase end
+                22: begin case (col)
+                    0: s=84;  12:s=142; 13:s=188; 17:s=158; 44:s=0;
+                endcase end
+                23: begin case (col)
+                    1: s=156; 2: s=147; 10:s=170; 18:s=152; 45:s=0;
+                endcase end
+                24: begin case (col)
+                    0: s=112; 3: s=86;  4: s=236; 11:s=116; 22:s=222; 46:s=0;
+                endcase end
+                25: begin case (col)
+                    1: s=23;  6: s=136; 7: s=116; 14:s=182; 47:s=0;
+                endcase end
+                26: begin case (col)
+                    0: s=195; 2: s=243; 4: s=215; 15:s=61;  48:s=0;
+                endcase end
+                27: begin case (col)
+                    1: s=25;  6: s=104; 8: s=194; 49:s=0;
+                endcase end
+                28: begin case (col)
+                    0: s=128; 4: s=165; 19:s=181; 21:s=63;  50:s=0;
+                endcase end
+                29: begin case (col)
+                    1: s=86;  14:s=236; 18:s=84;  25:s=6;   51:s=0;
+                endcase end
+                30: begin case (col)
+                    0: s=216; 10:s=73;  13:s=120; 24:s=9;   52:s=0;
+                endcase end
+                31: begin case (col)
+                    1: s=95;  7: s=177; 22:s=172; 25:s=61;  53:s=0;
+                endcase end
+                32: begin case (col)
+                    0: s=221; 12:s=112; 14:s=199; 24:s=121; 54:s=0;
+                endcase end
+                33: begin case (col)
+                    1: s=2;   2: s=187; 11:s=41;  21:s=211; 55:s=0;
+                endcase end
+                34: begin case (col)
+                    0: s=127; 7: s=167; 15:s=164; 17:s=159; 56:s=0;
+                endcase end
+                35: begin case (col)
+                    1: s=161; 6: s=197; 12:s=207; 22:s=103; 57:s=0;
+                endcase end
+                36: begin case (col)
+                    0: s=37;  14:s=105; 15:s=51;  18:s=120; 58:s=0;
+                endcase end
+                37: begin case (col)
+                    1: s=198; 13:s=220; 23:s=122; 59:s=0;
+                endcase end
+                38: begin case (col)
+                    0: s=167; 9: s=151; 10:s=157; 12:s=163; 60:s=0;
+                endcase end
+                39: begin case (col)
+                    1: s=173; 3: s=139; 7: s=149; 19:s=0;   61:s=0;
+                endcase end
+                40: begin case (col)
+                    0: s=157; 8: s=137; 17:s=149; 62:s=0;
+                endcase end
+                41: begin case (col)
+                    1: s=167; 3: s=173; 9: s=139; 18:s=151; 63:s=0;
+                endcase end
+                42: begin case (col)
+                    0: s=149; 4: s=157; 24:s=137; 64:s=0;
+                endcase end
+                43: begin case (col)
+                    1: s=151; 16:s=163; 18:s=173; 25:s=139; 65:s=0;
+                endcase end
+                44: begin case (col)
+                    0: s=139; 7: s=157; 8: s=163; 22:s=173; 66:s=0;
+                endcase end
+                45: begin case (col)
+                    1: s=149; 6: s=151; 10:s=167; 67:s=0;
+                endcase end
+                default: begin end
+            endcase
+            h_matrix_rom_shift = s;
+        end
+    endfunction
+
+    // ================================================================
+    // shift_unit bank: store S[j] + provide shifted term for AST
+    // ================================================================
+    logic [ZMAX-1:0] msg_ram_q        [0:Kb-1]; // stored S[j]
+    logic [ZMAX-1:0] shifted_msg_term [0:Kb-1]; // shifted term for AST
+
+    logic [$clog2(Kb)-1:0] msg_col_ptr;
+    logic [2:0]            ast_row_ptr;
+
+    // For the active AST row, drive each shifter’s shift control
+    logic [Kb-1:0] sh_en_a;
+    int signed     sh_val_a [0:Kb-1];
+
+    genvar gj;
+    generate
+        for (gj=0; gj<Kb; gj++) begin : GEN_SHIFT_UNIT
+            shift_unit #(.ZMAX(ZMAX)) u_shift (
+                .clk      (clk),
+                .rst_n    (rst_n),
+                .load_en  (msg_load_pulse && (msg_col_ptr == gj[$clog2(Kb)-1:0])),
+                .scol_in  (msg_in_eff),
+                .z_eff    (z_eff),
+                .sh_valid (sh_en_a[gj]),
+                .sh_amt   (sh_val_a[gj]),
+                .scol_q   (msg_ram_q[gj]),
+                .term_out (shifted_msg_term[gj])
+            );
+        end
+    endgenerate
+
+    generate
+        for (gj=0; gj<Kb; gj++) begin : GEN_SHIFT_CTRL
+            always_comb begin
+                int signed sh;
+                sh = h_matrix_rom_shift(ast_row_ptr, gj);
+                sh_en_a[gj]  = (sh >= 0);
+                sh_val_a[gj] = sh;
+            end
+        end
+    endgenerate
+
+    // ================================================================
+    // parity_unit bank: 42 parallel accumulators with per-cycle barrel shift
+    // ================================================================
+    logic [ZMAX-1:0] parity_p2_q [0:P2c-1];
+
+    logic            store_clr;
+    logic            store_en;
+    logic [ZMAX-1:0] parity_vec_in;
+    logic [P2c-1:0]  sh_en_p2;
+    int signed       sh_val_p2 [0:P2c-1];
+
+    genvar gr;
+    generate
+        for (gr=0; gr<P2c; gr++) begin : GEN_PARITY_UNIT
+            parity_unit #(.ZMAX(ZMAX)) u_pu (
+                .clk      (clk),
+                .rst_n    (rst_n),
+                .clr      (store_clr),
+                .en       (store_en),
+                .vec_in   (parity_vec_in),
+                .z_eff    (z_eff),
+                .sh_valid (sh_en_p2[gr]),
+                .sh_amt   (sh_val_p2[gr]),
+                .acc_q    (parity_p2_q[gr])
+            );
+        end
+    endgenerate
+
+    // ================================================================
+    // P1 equations (parallel combinational, registered once)
+    // ================================================================
+    logic [ZMAX-1:0] lambda_reg     [0:3];
+    logic [ZMAX-1:0] parity_p1_reg  [0:3];
+
+    function automatic logic [ZMAX-1:0] zc_ror(
+        input logic [ZMAX-1:0] v,
+        input int unsigned     sh,
+        input int unsigned     z
+    );
+        logic [ZMAX-1:0] tmp;
+        int unsigned s;
+        int unsigned i;
+        begin
+            tmp = '0;
+            if (z == 0) zc_ror = '0;
+            else begin
+                s = (sh % z);
+                for (i = 0; i < z; i++) tmp[i] = v[(i + s) % z];
+                for (i = z; i < ZMAX; i++) tmp[i] = 1'b0;
+                zc_ror = tmp;
+            end
+        end
+    endfunction
+
+    function automatic void compute_p1(
+        input  logic           bsel, // 0=B1, 1=B2
+        input  logic [ZMAX-1:0] lam0,
+        input  logic [ZMAX-1:0] lam1,
+        input  logic [ZMAX-1:0] lam2,
+        input  logic [ZMAX-1:0] lam3,
+        input  int unsigned     z,
+        output logic [ZMAX-1:0] o_p11,
+        output logic [ZMAX-1:0] o_p12,
+        output logic [ZMAX-1:0] o_p13,
+        output logic [ZMAX-1:0] o_p14
+    );
+        logic [ZMAX-1:0] tsum;
+        logic [ZMAX-1:0] p11, p12, p13, p14;
+        begin
+            tsum = lam0 ^ lam1 ^ lam2 ^ lam3;
+
+            if (!bsel) p11 = zc_ror(tsum, (105 % z), z);
+            else       p11 = zc_ror(tsum, 1, z);
+
+            if (!bsel) p12 = lam0 ^ zc_ror(p11, 1, z);
+            else       p12 = lam0 ^ p11;
+
+            if (!bsel) p14 = lam3 ^ zc_ror(p11, 1, z);
+            else       p14 = lam3 ^ p11;
+
+            p13 = lam2 ^ p14;
+
+            o_p11 = p11;
+            o_p12 = p12;
+            o_p13 = p13;
+            o_p14 = p14;
+        end
+    endfunction
+
+    function automatic logic [ZMAX-1:0] xor_reduce_22(input logic [ZMAX-1:0] v [0:Kb-1]);
+        logic [ZMAX-1:0] acc;
+        int i;
+        begin
+            acc = '0;
+            for (i=0; i<Kb; i++) acc ^= v[i];
+            xor_reduce_22 = acc;
+        end
+    endfunction
+
+    // ================================================================
+    // Control FSM (paper-style naming)
+    // ================================================================
+    typedef enum logic [2:0] {
+        IDLE,
+        LOAD,     // accept S[0..21], do CST accumulate on-the-fly
+        SHIFT,    // 4 cycles (A rows)
+        P1,       // 1 cycle register
+        D,        // 4 cycles
+        DONE,
+        OUTPUT
+    } state_e;
+
+    state_e state;
+    logic [2:0] d_phase_ptr;
+
+    // -------------------------
+    // Handshake renames
+    // -------------------------
+    assign msg_addr      = msg_col_ptr;
+    assign msg_wr_ready  = (state == LOAD);
+
+    assign msg_load_pulse = (state == LOAD) && msg_wr_en && msg_wr_ready;
+    assign msg_in_eff     = (shorten_mask[msg_col_ptr] ? '0 : msg_in);
+
+    always_comb busy = (state != IDLE);
+
+    // encode_done pulse
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) encode_done <= 1'b0;
+        else        encode_done <= (state == DONE);
+    end
+
+    // ================================================================
+    // Output mux uses msg RAM for S and regs for P1/P2(acc)
+    // ================================================================
+    function automatic logic [ZMAX-1:0] mux_col(input int idx);
+        if (idx < Kb)               mux_col = msg_ram_q[idx];
+        else if (idx < Kb + P1c)    mux_col = parity_p1_reg[idx - Kb];
+        else                        mux_col = parity_p2_q[idx - (Kb + P1c)];
+    endfunction
+
+    logic [$clog2(Nb)-1:0] out_idx;
+
+    // ================================================================
+    // CST + D-phase controls (same behavior, renamed)
+    // ================================================================
+    always_comb begin
+        store_clr     = 1'b0;
+        store_en      = 1'b0;
+        parity_vec_in = '0;
+
+        for (int r=0; r<P2c; r++) begin
+            sh_en_p2[r]  = 1'b0;
+            sh_val_p2[r] = 0;
+        end
+
+        // one-cycle clear pulse when start asserted in IDLE
+        if (state == IDLE && start) begin
+            store_clr = 1'b1;
+        end
+
+        if (state == LOAD) begin
+            store_en      = (msg_wr_en && msg_wr_ready);
+            parity_vec_in = (shorten_mask[msg_col_ptr] ? '0 : msg_in);
+
+            for (int r=0; r<P2c; r++) begin
+                int signed sh;
+                sh = h_matrix_rom_shift(r + 4, msg_col_ptr);
+                sh_en_p2[r]  = (sh >= 0);
+                sh_val_p2[r] = sh;
+            end
+        end
+        else if (state == D) begin
+            store_en      = 1'b1;
+            parity_vec_in = parity_p1_reg[d_phase_ptr];
+
+            for (int r=0; r<P2c; r++) begin
+                int signed sh;
+                sh = h_matrix_rom_shift(r + 4, 22 + d_phase_ptr);
+                sh_en_p2[r]  = (sh >= 0);
+                sh_val_p2[r] = sh;
+            end
+        end
+    end
+
+    // ================================================================
+    // Main sequential control (same schedule, renamed)
+    // ================================================================
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state       <= IDLE;
+            msg_col_ptr <= '0;
+            ast_row_ptr <= '0;
+            d_phase_ptr <= '0;
+
+            for (int i=0;i<4;i++) begin
+                lambda_reg[i]    <= '0;
+                parity_p1_reg[i] <= '0;
+            end
+
+            encode_valid   <= 1'b0;
+            codeword_out   <= '0;
+            codeword_addr  <= '0;
+            out_idx        <= '0;
+        end
+        else begin
+            case (state)
+                IDLE: begin
+                    encode_valid <= 1'b0;
+                    if (start) begin
+                        msg_col_ptr <= '0;
+                        state       <= LOAD;
+                    end
+                end
+
+                LOAD: begin
+                    if (msg_wr_en && msg_wr_ready) begin
+                        if (msg_col_ptr == Kb-1) begin
+                            ast_row_ptr <= 0;
+                            state       <= SHIFT;
+                        end else begin
+                            msg_col_ptr <= msg_col_ptr + 1;
+                        end
+                    end
+                end
+
+                SHIFT: begin
+                    lambda_reg[ast_row_ptr] <= xor_reduce_22(shifted_msg_term);
+                    if (ast_row_ptr == 3) state <= P1;
+                    else                  ast_row_ptr <= ast_row_ptr + 1;
+                end
+
+                P1: begin
+                    logic [ZMAX-1:0] p11, p12, p13, p14;
+                    compute_p1(bg_sel, lambda_reg[0], lambda_reg[1], lambda_reg[2], lambda_reg[3], z_eff,
+                               p11, p12, p13, p14);
+                    parity_p1_reg[0] <= p11;
+                    parity_p1_reg[1] <= p12;
+                    parity_p1_reg[2] <= p13;
+                    parity_p1_reg[3] <= p14;
+
+                    d_phase_ptr <= 0;
+                    state       <= D;
+                end
+
+                D: begin
+                    if (d_phase_ptr == 3) state <= DONE;
+                    else                  d_phase_ptr <= d_phase_ptr + 1;
+                end
+
+                DONE: begin
+                    out_idx       <= (puncture_2z ? 2 : 0);
+                    codeword_out  <= mux_col(puncture_2z ? 2 : 0);
+                    codeword_addr <= (puncture_2z ? 2 : 0);
+                    encode_valid  <= 1'b1;
+                    state         <= OUTPUT;
+                end
+
+                OUTPUT: begin
+                    if (encode_valid && encode_ready) begin
+                        if (out_idx == Nb-1) begin
+                            encode_valid <= 1'b0;
+                            state        <= IDLE;
+                        end else begin
+                            out_idx       <= out_idx + 1;
+                            codeword_out  <= mux_col(out_idx + 1);
+                            codeword_addr <= out_idx + 1;
+                        end
+                    end
+                end
+
+                default: state <= IDLE;
+            endcase
+        end
+    end
+
+endmodule
+
+
+// ================================================================
+// shift_unit: stores S[j], produces barrel-shifted term for AST
+// ================================================================
+module shift_unit #(
+    parameter int ZMAX = 384
+)(
+    input  logic            clk,
+    input  logic            rst_n,
+
+    input  logic            load_en,
+    input  logic [ZMAX-1:0] scol_in,
+
+    input  logic [8:0]      z_eff,
+
+    input  logic            sh_valid,
+    input  int signed       sh_amt,
+
+    output logic [ZMAX-1:0] scol_q,
+    output logic [ZMAX-1:0] term_out
+);
+
+    function automatic logic [ZMAX-1:0] ror_z(
+        input logic [ZMAX-1:0] v,
+        input int unsigned     sh,
+        input int unsigned     z
+    );
+        logic [ZMAX-1:0] tmp;
+        int unsigned s;
+        int unsigned i;
+        begin
+            tmp = '0;
+            if (z == 0) ror_z = '0;
+            else begin
+                s = (sh % z);
+                for (i = 0; i < z; i++) tmp[i] = v[(i + s) % z];
+                for (i = z; i < ZMAX; i++) tmp[i] = 1'b0;
+                ror_z = tmp;
+            end
+        end
+    endfunction
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) scol_q <= '0;
+        else if (load_en)  scol_q <= scol_in;
+    end
+
+    always_comb begin
+        if (sh_valid) term_out = ror_z(scol_q, int'(sh_amt), z_eff);
+        else          term_out = '0;
+    end
+
+endmodule
+
+
+// ================================================================
+// parity_unit: per-row barrel shifter + XOR accumulator flop
+// ================================================================
+module parity_unit #(
+    parameter int ZMAX = 384
+)(
+    input  logic            clk,
+    input  logic            rst_n,
+
+    input  logic            clr,
+    input  logic            en,
+
+    input  logic [ZMAX-1:0] vec_in,
+    input  logic [8:0]      z_eff,
+
+    input  logic            sh_valid,
+    input  int signed       sh_amt,
+
+    output logic [ZMAX-1:0] acc_q
+);
+
+    function automatic logic [ZMAX-1:0] ror_z(
+        input logic [ZMAX-1:0] v,
+        input int unsigned     sh,
+        input int unsigned     z
+    );
+        logic [ZMAX-1:0] tmp;
+        int unsigned s;
+        int unsigned i;
+        begin
+            tmp = '0;
+            if (z == 0) ror_z = '0;
+            else begin
+                s = (sh % z);
+                for (i = 0; i < z; i++) tmp[i] = v[(i + s) % z];
+                for (i = z; i < ZMAX; i++) tmp[i] = 1'b0;
+                ror_z = tmp;
+            end
+        end
+    endfunction
+
+    logic [ZMAX-1:0] term;
+    always_comb begin
+        if (sh_valid) term = ror_z(vec_in, int'(sh_amt), z_eff);
+        else          term = '0;
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)         acc_q <= '0;
+        else if (clr)       acc_q <= '0;
+        else if (en)        acc_q <= acc_q ^ term;
+        else                acc_q <= acc_q;
+    end
+
+endmodule
